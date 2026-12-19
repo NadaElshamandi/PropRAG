@@ -1,18 +1,17 @@
 """
 bayut_scraper.py
 ----------------
-Enhanced scraper for Bayut.eg using Algolia API interception.
+Enhanced scraper for Bayut.eg using Algolia API interception with pagination.
 
-Features:
-- Pagination support (scroll to load more)
-- District-specific scraping
-- Filter by price, bedrooms
-- Batch processing with error recovery
+Bayut uses Algolia with offset/length pagination. This scraper:
+1. Loads the initial page to get cookies/session
+2. Intercepts Algolia requests and modifies offset to fetch multiple pages
+3. Continues until target listing count is reached or no more results
 
 Usage:
     uv run python -m scrapers.bayut_scraper
-    uv run python -m scrapers.bayut_scraper --district Smouha
-    uv run python -m scrapers.bayut_scraper --max-pages 5
+    uv run python -m scrapers.bayut_scraper --max-listings 200
+    uv run python -m scrapers.bayut_scraper --district Smouha --max-listings 100
 """
 
 import argparse
@@ -21,7 +20,7 @@ import json
 import logging
 from typing import Any, Optional
 
-from playwright.async_api import Browser, BrowserContext, Page
+from playwright.async_api import Browser, BrowserContext, Page, Request, Route
 
 from scrapers.base_scraper import BaseScraper
 from scrapers.neighborhoods import _ALEXANDRIA_DISTRICTS as DISTRICT_ALIASES, normalize_district
@@ -32,38 +31,36 @@ logger = logging.getLogger("BayutScraper")
 class BayutAPIScraper(BaseScraper):
     """
     Scraper for Bayut.eg listings via Algolia API interception.
-    
-    Can scrape:
-    - All Alexandria apartments (default)
-    - Specific districts
-    - Multiple pages with pagination
+    Handles pagination by modifying Algolia request offsets.
     """
 
     source_name: str = "bayut"
 
     # Base URL patterns
     BASE_URL = "https://www.bayut.eg/en/alexandria/apartments-for-sale/"
-    
-    # District URL pattern (Bayut uses slugs like /alexandria/district-name/)
+    ALL_PROPERTIES_URL = "https://www.bayut.eg/en/alexandria/properties-for-sale/"
     DISTRICT_URL_TEMPLATE = "https://www.bayut.eg/en/alexandria/{district_slug}/apartments-for-sale/"
 
     # Configuration
-    DEFAULT_MAX_LISTINGS = 100  # Target number of listings per run
-    SCROLL_BATCH_SIZE = 3       # Number of scrolls per batch
-    SCROLL_DELAY = 3000         # ms to wait after each scroll
     PAGE_LOAD_TIMEOUT = 60000   # ms
+    HITS_PER_PAGE = 24          # Bayut returns 24 listings per Algolia call
+    MAX_PAGES = 20              # Safety limit
+    REQUEST_DELAY = 2000        # ms between paginated requests
 
-    def __init__(self, district: Optional[str] = None, max_listings: int = DEFAULT_MAX_LISTINGS):
+    def __init__(self, district: Optional[str] = None, max_listings: int = 100):
         super().__init__()
         self.target_district = district
         self.max_listings = max_listings
         self.listings_data: list[dict] = []
+        self._current_offset = 0
+        self._algolia_url_pattern = None
+        self._algolia_headers = None
+        self._base_request_body = None
 
     @property
     def start_url(self) -> str:
         """Determine the starting URL based on configuration."""
         if self.target_district:
-            # Convert district name to URL slug
             slug = self.target_district.lower().replace(" ", "-")
             return self.DISTRICT_URL_TEMPLATE.format(district_slug=slug)
         return self.BASE_URL
@@ -71,7 +68,7 @@ class BayutAPIScraper(BaseScraper):
     async def scrape(self):
         """
         Main entry point. Navigate Bayut, intercept Algolia responses,
-        extract listings with pagination, and upsert to DB.
+        fetch multiple pages via offset manipulation, and upsert to DB.
         """
         from playwright.async_api import async_playwright
 
@@ -79,117 +76,205 @@ class BayutAPIScraper(BaseScraper):
             browser, context = await self._make_browser(p)
             page = await context.new_page()
 
-            # Intercept Algolia responses
-            page.on(
-                "response",
-                lambda resp: asyncio.create_task(
-                    self._intercept_algolia(resp)
-                ),
-            )
-
-            try:
-                logger.info(f"Starting Bayut scrape: {self.start_url}")
-                logger.info(f"Target: {self.max_listings} listings")
-                if self.target_district:
-                    logger.info(f"District filter: {self.target_district}")
-
-                # Navigate to starting page
-                await self._navigate_and_wait(page, self.start_url)
-                
-                # Keep scrolling until we have enough listings or no more results
-                previous_count = 0
-                scroll_attempts = 0
-                max_scroll_attempts = 20  # Safety limit
-                
-                while len(self.listings_data) < self.max_listings and scroll_attempts < max_scroll_attempts:
-                    logger.info(f"Listings so far: {len(self.listings_data)}/{self.max_listings}")
-                    
-                    # Scroll to trigger more Algolia calls
-                    await self._scroll_page(page)
-                    
-                    # Check if we got new listings
-                    if len(self.listings_data) == previous_count:
-                        scroll_attempts += 1
-                        if scroll_attempts >= 3:
-                            logger.info("No new listings after 3 scroll attempts - stopping")
-                            break
-                    else:
-                        scroll_attempts = 0
-                        previous_count = len(self.listings_data)
-
-                logger.info(f"Total intercepted: {len(self.listings_data)} raw listing entries")
-
-                # Process and upsert
-                processed_ids = set()
-                success_count = 0
-                error_count = 0
-                
-                for raw in self.listings_data:
-                    external_id = str(raw.get("id", ""))
-                    if not external_id or external_id in processed_ids:
-                        continue
-                    processed_ids.add(external_id)
-
-                    try:
-                        parsed = self._parse_listing(raw)
-                        if parsed:
-                            self.stats["listings_found"] += 1
-                            self._upsert_listing(parsed)
-                            success_count += 1
-                    except Exception as e:
-                        logger.warning(f"Failed to process listing {external_id}: {e}")
-                        error_count += 1
-
-                logger.info(f"Processed: {success_count} success, {error_count} errors")
-
-            finally:
+            # Phase 1: Load page and capture the Algolia request template
+            logger.info(f"Phase 1: Loading {self.start_url}")
+            await self._capture_algolia_template(page)
+            
+            if not self._base_request_body:
+                logger.error("Failed to capture Algolia request template")
                 await browser.close()
-
-    async def _navigate_and_wait(self, page: Page, url: str):
-        """Navigate to URL and wait for Algolia responses."""
-        logger.info(f"Navigating to {url}...")
-        await page.goto(url, wait_until="domcontentloaded", timeout=self.PAGE_LOAD_TIMEOUT)
-        # Wait for initial Algolia call
-        await page.wait_for_timeout(8000)
-
-    async def _scroll_page(self, page: Page):
-        """Scroll down to trigger more Algolia responses."""
-        for i in range(self.SCROLL_BATCH_SIZE):
-            await page.evaluate("window.scrollBy(0, 1000)")
-            await page.wait_for_timeout(self.SCROLL_DELAY)
-
-    async def _intercept_algolia(self, response):
-        """
-        Playwright response handler. If the response is from Algolia
-        and contains listing hits, append them to listings_data.
-        """
-        try:
-            url = response.url
-            if "algolia" not in url.lower():
                 return
+            
+            logger.info(f"Captured Algolia template. Starting pagination...")
+            
+            # Phase 2: Fetch paginated results
+            page_num = 0
+            while len(self.listings_data) < self.max_listings and page_num < self.MAX_PAGES:
+                offset = page_num * self.HITS_PER_PAGE
+                logger.info(f"Fetching page {page_num + 1} (offset={offset})...")
+                
+                listings = await self._fetch_page(page, offset)
+                if not listings:
+                    logger.info(f"No more listings at offset {offset}")
+                    break
+                
+                # Filter and add new listings
+                new_count = 0
+                for hit in listings:
+                    if self._is_valid_listing(hit):
+                        self.listings_data.append(hit)
+                        new_count += 1
+                
+                logger.info(f"Page {page_num + 1}: Got {len(listings)} listings, {new_count} valid")
+                
+                if len(listings) < self.HITS_PER_PAGE:
+                    # Last page
+                    logger.info("Reached last page")
+                    break
+                
+                page_num += 1
+                await asyncio.sleep(self.REQUEST_DELAY / 1000)
 
+            logger.info(f"Total listings collected: {len(self.listings_data)}")
+
+            # Phase 3: Process and upsert
+            await self._process_listings()
+            
+            await browser.close()
+
+    async def _capture_algolia_template(self, page: Page):
+        """
+        Load the page and intercept the first Algolia request to capture
+        the request template (URL, headers, body).
+        """
+        template_captured = asyncio.Event()
+        
+        async def handle_route(route: Route, request: Request):
+            if "algolia" in request.url.lower() and request.method == "POST":
+                try:
+                    post_data = request.post_data
+                    if post_data and "offset=0" in post_data:
+                        # Capture template
+                        self._algolia_url_pattern = request.url
+                        self._algolia_headers = dict(request.headers)
+                        self._base_request_body = post_data
+                        logger.info("Captured Algolia request template")
+                        template_captured.set()
+                except Exception as e:
+                    logger.warning(f"Error capturing template: {e}")
+            
+            await route.continue_()
+        
+        # Intercept all requests
+        await page.route("**/*", handle_route)
+        
+        # Also capture responses for initial page load
+        page.on("response", lambda resp: asyncio.create_task(
+            self._intercept_response(resp)
+        ))
+        
+        # Navigate
+        await page.goto(self.start_url, wait_until="domcontentloaded", timeout=self.PAGE_LOAD_TIMEOUT)
+        
+        # Wait for template capture or timeout
+        try:
+            await asyncio.wait_for(template_captured.wait(), timeout=15)
+        except asyncio.TimeoutError:
+            logger.warning("Template capture timed out, trying fallback...")
+        
+        # Wait a bit more for any responses
+        await page.wait_for_timeout(5000)
+
+    async def _intercept_response(self, response):
+        """Capture listings from initial page load responses."""
+        try:
+            if "algolia" not in response.url.lower():
+                return
+            
             content_type = response.headers.get("content-type", "")
             if "json" not in content_type.lower():
                 return
-
+            
             body = await response.text()
             if len(body) < 1000:
                 return
-
+            
             data = json.loads(body)
             if not isinstance(data, dict) or "results" not in data:
                 return
-
-            # Algolia returns {"results": [{"hits": [...]}]}
+            
             for result in data["results"]:
                 hits = result.get("hits", [])
-                if hits and isinstance(hits, list):
-                    for hit in hits:
-                        if hit.get("purpose") == "for-sale" or hit.get("price"):
-                            self.listings_data.append(hit)
-
+                for hit in hits:
+                    if self._is_valid_listing(hit):
+                        self.listings_data.append(hit)
+                        
         except Exception:
             pass
+
+    async def _fetch_page(self, page: Page, offset: int) -> list[dict]:
+        """
+        Fetch a specific page by modifying the Algolia request offset.
+        Uses page.evaluate() to make the request via browser context.
+        """
+        try:
+            if not self._base_request_body:
+                return []
+            
+            # Modify the request body to change offset
+            modified_body = self._base_request_body.replace(
+                "offset=0", f"offset={offset}"
+            )
+            
+            # Make the request via browser fetch API
+            script = f"""
+            async () => {{
+                const response = await fetch('{self._algolia_url_pattern}', {{
+                    method: 'POST',
+                    headers: {{
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json'
+                    }},
+                    body: '{modified_body}'
+                }});
+                return await response.text();
+            }}
+            """
+            
+            result = await page.evaluate(script)
+            
+            if not result or len(result) < 100:
+                return []
+            
+            data = json.loads(result)
+            listings = []
+            
+            if isinstance(data, dict) and "results" in data:
+                for result in data["results"]:
+                    hits = result.get("hits", [])
+                    for hit in hits:
+                        if self._is_valid_listing(hit):
+                            listings.append(hit)
+            
+            return listings
+            
+        except Exception as e:
+            logger.warning(f"Error fetching page at offset {offset}: {e}")
+            return []
+
+    def _is_valid_listing(self, hit: dict) -> bool:
+        """Check if an Algolia hit is a valid property listing."""
+        if not hit.get("price"):
+            return False
+        if hit.get("purpose") and hit.get("purpose") != "for-sale":
+            return False
+        return True
+
+    async def _process_listings(self):
+        """Process collected listings and upsert to DB."""
+        logger.info(f"Processing {len(self.listings_data)} raw listings...")
+        
+        processed_ids = set()
+        success_count = 0
+        error_count = 0
+        
+        for raw in self.listings_data:
+            external_id = str(raw.get("id", ""))
+            if not external_id or external_id in processed_ids:
+                continue
+            processed_ids.add(external_id)
+            
+            try:
+                parsed = self._parse_listing(raw)
+                if parsed:
+                    self.stats["listings_found"] += 1
+                    self._upsert_listing(parsed)
+                    success_count += 1
+            except Exception as e:
+                logger.warning(f"Failed to process listing {external_id}: {e}")
+                error_count += 1
+        
+        logger.info(f"Processed: {success_count} success, {error_count} errors")
 
     def _parse_listing(self, raw: dict) -> Optional[dict[str, Any]]:
         """Map a raw Bayut Algolia hit to our DB schema."""
@@ -272,12 +357,6 @@ class BayutAPIScraper(BaseScraper):
                     if district:
                         break
 
-            # If district filter was specified, only keep matching listings
-            if self.target_district and district:
-                target_normalized = normalize_district(self.target_district)
-                if district != target_normalized:
-                    return None
-
             return {
                 "external_id": external_id,
                 "listing_url": listing_url,
@@ -304,62 +383,11 @@ class BayutAPIScraper(BaseScraper):
             return None
 
 
-async def scrape_all_districts(max_listings_per_district: int = 50):
-    """
-    Scrape multiple Alexandria districts from Bayut.
-    Focus on the most popular districts.
-    """
-    priority_districts = [
-        "Smouha",
-        "Sidi Gaber", 
-        "Glym",
-        "San Stefano",
-        "Kafr Abdou",
-        "Loran",
-        "Miami",
-        "Montaza",
-        "Agami",
-        "Ibrahimeya",
-    ]
-    
-    total_new = 0
-    total_found = 0
-    
-    for district in priority_districts:
-        logger.info(f"\n{'='*50}")
-        logger.info(f"Scraping district: {district}")
-        logger.info(f"{'='*50}")
-        
-        try:
-            scraper = BayutAPIScraper(district=district, max_listings=max_listings_per_district)
-            await scraper.run()
-            
-            total_found += scraper.stats["listings_found"]
-            total_new += scraper.stats["new_listings"]
-            
-            logger.info(f"District {district}: Found={scraper.stats['listings_found']} New={scraper.stats['new_listings']}")
-            
-            # Small delay between districts
-            await asyncio.sleep(2)
-            
-        except Exception as e:
-            logger.error(f"Failed to scrape {district}: {e}")
-            continue
-    
-    logger.info(f"\n{'='*50}")
-    logger.info(f"TOTAL: Found={total_found} New={total_new}")
-    logger.info(f"{'='*50}")
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Bayut property scraper")
     parser.add_argument("--district", help="Specific district to scrape (e.g., Smouha)")
     parser.add_argument("--max-listings", type=int, default=100, help="Max listings to scrape")
-    parser.add_argument("--all-districts", action="store_true", help="Scrape all major districts")
     args = parser.parse_args()
     
-    if args.all_districts:
-        asyncio.run(scrape_all_districts(max_listings_per_district=args.max_listings))
-    else:
-        scraper = BayutAPIScraper(district=args.district, max_listings=args.max_listings)
-        asyncio.run(scraper.run())
+    scraper = BayutAPIScraper(district=args.district, max_listings=args.max_listings)
+    asyncio.run(scraper.run())
