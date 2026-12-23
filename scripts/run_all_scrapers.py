@@ -18,9 +18,10 @@ import asyncio
 import logging
 import sys
 from datetime import datetime
+from pathlib import Path
 
 # Add parent directory to path
-sys.path.insert(0, str(__file__).parent.parent)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scrapers.propertyfinder_scraper import PropertyFinderScraper
 from scrapers.bayut_scraper import BayutAPIScraper, scrape_all_districts

@@ -14,7 +14,12 @@ from typing import Optional
 
 from dotenv import load_dotenv
 from playwright.async_api import Browser, BrowserContext
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import (
+    retry,
+    retry_if_not_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from scrapers.db import DBClient
 
@@ -25,6 +30,10 @@ logging.basicConfig(
     format="%(asctime)s [%(name)s] %(levelname)s — %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+
+
+class ScrapeBlockedError(RuntimeError):
+    """The site refused to serve us (e.g. a security check). Not retried."""
 
 
 class BaseScraper(ABC):
@@ -168,6 +177,7 @@ class BaseScraper(ABC):
     # ── Main run ─────────────────────────────────────────────────────────────
 
     @retry(
+        retry=retry_if_not_exception_type(ScrapeBlockedError),
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=2, min=5, max=60),
         reraise=True,
