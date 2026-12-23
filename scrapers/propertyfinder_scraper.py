@@ -83,11 +83,9 @@ class PropertyFinderScraper(BaseScraper):
                             self.logger.warning(f"Failed to process card: {e}")
                             continue
 
-                    # Check if there's a next page
-                    has_next = await page.query_selector(self.SEL_NEXT_PAGE)
-                    if not has_next:
-                        self.logger.info("No next page — pagination complete.")
-                        break
+                    # Pages are addressed by ?page=N, so no "next" button is needed:
+                    # the loop stops at MAX_PAGES (--max-pages) or on a page with no cards.
+                    # (The old next-button selector no longer matches the site.)
 
                     await asyncio.sleep(self.DELAY_BETWEEN_PAGES)
 
@@ -256,5 +254,13 @@ class PropertyFinderScraper(BaseScraper):
 # ── Run standalone ───────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="PropertyFinder scraper")
+    parser.add_argument("--max-pages", type=int, default=PropertyFinderScraper.MAX_PAGES,
+                        help="Stop after this many result pages (~25 listings each)")
+    args = parser.parse_args()
+
     scraper = PropertyFinderScraper()
+    scraper.MAX_PAGES = args.max_pages
     asyncio.run(scraper.run())

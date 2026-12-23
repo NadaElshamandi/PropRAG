@@ -6,6 +6,7 @@ Handles: DB client, deduplication, logging, retry logic.
 """
 
 import logging
+import re
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
@@ -150,21 +151,23 @@ class BaseScraper(ABC):
     def _clean_price(raw: str) -> Optional[int]:
         if not raw:
             return None
-        digits = "".join(c for c in raw if c.isdigit())
+        digits = "".join(c for c in raw if c.isdecimal())  # isdecimal: ASCII-style digits only, not '²'
         return int(digits) if digits else None
 
     @staticmethod
     def _clean_area(raw: str) -> Optional[float]:
         if not raw:
             return None
-        digits = "".join(c for c in raw if c.isdigit() or c == ".")
-        return float(digits) if digits else None
+        # First number in the text: "1,200 m²" -> 1200.0, "400²" -> 400.0
+        # (str.isdigit() counts '²' as a digit, which broke the old version.)
+        m = re.search(r"\d[\d,]*(?:\.\d+)?", raw)
+        return float(m.group().replace(",", "")) if m else None
 
     @staticmethod
     def _clean_int(raw: str) -> Optional[int]:
         if not raw:
             return None
-        digits = "".join(c for c in raw if c.isdigit())
+        digits = "".join(c for c in raw if c.isdecimal())  # isdecimal: ASCII-style digits only, not '²'
         return int(digits) if digits else None
 
     # ── Abstract interface ───────────────────────────────────────────────────
