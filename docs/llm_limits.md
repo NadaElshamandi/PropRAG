@@ -15,4 +15,5 @@ Checked on: 2026-12-27 (re-check before evals and before deploying; these change
 - Groq limits are per organization and per model; whichever limit is hit first returns HTTP 429.
 - Budget for the 20-question eval: 20 /ask calls per run.
   - Groq: 100 requests/day → at most 5 full eval runs a day.
-  - Gemini: 5 requests/min → the eval script must wait ~12 s between calls (a run takes ~4 min).
+  - Gemini 3.8 Flash: only 20 requests/day → one full eval run uses the whole day. Use it for the live demo only.
+  - Gemini 3.5 Flash Lite (500/day, 15/min) or Groq (100/day) for evals; at 15/min the script waits ~4 s between calls.
